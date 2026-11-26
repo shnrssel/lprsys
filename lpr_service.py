@@ -18,12 +18,13 @@ import csv
 import json
 import multiprocessing as mp
 import os
-import queue
 import re
+import sqlite3
 import threading
 import time
 import uuid
 from collections import Counter, deque
+from contextlib import closing
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -276,78 +277,113 @@ class ApiClient:
     def __init__(self, cfg, cam_id):
         import requests
         self.requests = requests
-        self.cfg = cfg
-        self.enabled = cfg.get("enabled", True) and bool(cfg.get("event_url"))
+        self.event_url = env_value(cfg.get("event_url", ""))
+        self.status_url = env_value(cfg.get("status_url", ""))
+        self.enabled = cfg.get("enabled", True) and bool(self.event_url)
+        self.timeout = cfg.get("timeout_sec", 5)
+        self.retry_delay = cfg.get("retry_every_sec", 30)
         self.headers = {"Content-Type": "application/json"}
         key = env_value(cfg.get("api_key", ""))
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
-        os.makedirs(cfg.get("offline_queue_dir", "pending"), exist_ok=True)
-        self.pending_file = os.path.join(cfg.get("offline_queue_dir", "pending"), f"{cam_id}.jsonl")
-        self.q = queue.Queue()
-        if self.enabled:
-            threading.Thread(target=self._worker, daemon=True).start()
+        if not self.enabled:
+            return
+
+        queue_dir = cfg.get("offline_queue_dir", "pending")
+        os.makedirs(queue_dir, exist_ok=True)
+        self.db_path = os.path.join(queue_dir, f"{cam_id}.sqlite3")
+        legacy_path = os.path.join(queue_dir, f"{cam_id}.jsonl")
+        with closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS events (
+                    event_id TEXT NOT NULL UNIQUE,
+                    payload TEXT NOT NULL,
+                    retry_at REAL NOT NULL DEFAULT 0,
+                    rejected_status INTEGER
+                )
+            """)
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS events_ready
+                ON events (retry_at) WHERE rejected_status IS NULL
+            """)
+            if os.path.exists(legacy_path):
+                with open(legacy_path, encoding="utf-8") as pending:
+                    for line in pending:
+                        if not line.strip():
+                            continue
+                        try:
+                            event_id = json.loads(line)["event_id"]
+                        except (ValueError, KeyError, TypeError):
+                            print(f"[API] unreadable queued event in {legacy_path}; see migrated archive")
+                            continue
+                        db.execute("INSERT OR IGNORE INTO events (event_id, payload) VALUES (?, ?)",
+                                   (event_id, line))
+        if os.path.exists(legacy_path):
+            os.replace(legacy_path, legacy_path + ".migrated")
+
+        self.wake = threading.Event()
+        self.stopping = threading.Event()
+        self.worker = threading.Thread(target=self._worker, daemon=True)
+        self.worker.start()
 
     def _post(self, url, payload, session=None):
+        client = self.requests if session is None else session
         try:
-            client = self.requests if session is None else session
-            r = client.post(url, json=payload, headers=self.headers,
-                            timeout=self.cfg.get("timeout_sec", 5))
-            if 200 <= r.status_code < 300:
-                return True
-            print(f"[API] {url} -> HTTP {r.status_code}: {r.text[:200]}")
-        except Exception as e:
-            print(f"[API] {url} failed: {e.__class__.__name__}")
-        return False
+            response = client.post(url, json=payload, headers=self.headers,
+                                   timeout=self.timeout, allow_redirects=False)
+        except self.requests.RequestException as exc:
+            print(f"[API] request failed: {type(exc).__name__}")
+            return None
+        if not 200 <= response.status_code < 300:
+            print(f"[API] HTTP {response.status_code}")
+        return response.status_code
 
     def send_event(self, payload):
         if self.enabled:
-            self.q.put(payload)
+            with closing(sqlite3.connect(self.db_path)) as db, db:
+                db.execute("INSERT OR IGNORE INTO events (event_id, payload, retry_at) VALUES (?, ?, ?)",
+                           (payload["event_id"], json.dumps(payload), time.time()))
+            self.wake.set()
 
     def send_status(self, payload):
-        url = self.cfg.get("status_url")
-        if self.enabled and url:
-            threading.Thread(target=self._post, args=(url, payload), daemon=True).start()
+        if self.enabled and self.status_url:
+            threading.Thread(target=self._post, args=(self.status_url, payload), daemon=True).start()
 
-    def _save_pending(self, payload):
-        with open(self.pending_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(payload) + "\n")
-
-    def _flush_pending(self, session):
-        if not os.path.exists(self.pending_file):
-            return
-        with open(self.pending_file, encoding="utf-8") as f:
-            items = [json.loads(l) for l in f if l.strip()]
-        left = []
-        for i, p in enumerate(items):
-            if not self._post(self.cfg["event_url"], p, session):
-                left = items[i:]
-                break
-        if left:
-            with open(self.pending_file, "w", encoding="utf-8") as f:
-                f.writelines(json.dumps(p) + "\n" for p in left)
-        else:
-            os.remove(self.pending_file)
-            print(f"[API] resent {len(items)} queued event(s)")
+    def close(self):
+        if self.enabled:
+            self.stopping.set()
+            self.wake.set()
+            self.worker.join(timeout=self.timeout)
 
     def _worker(self):
-        with self.requests.Session() as session:
-            self._send_events(session)
+        with self.requests.Session() as session, closing(sqlite3.connect(self.db_path)) as db:
+            while True:
+                self.wake.clear()
+                row = db.execute("""
+                    SELECT event_id, payload, retry_at FROM events
+                    WHERE rejected_status IS NULL
+                    ORDER BY retry_at, rowid LIMIT 1
+                """).fetchone()
+                delay = max(0, row[2] - time.time()) if row else None
+                if delay != 0:
+                    if self.stopping.is_set():
+                        return
+                    self.wake.wait(delay)
+                    continue
 
-    def _send_events(self, session):
-        next_flush = time.monotonic()
-        while True:
-            try:
-                p = self.q.get(timeout=10)
-                if self._post(self.cfg["event_url"], p, session):
-                    print(f"[API] sent {p['plate']} ({p['camera_id']})")
-                else:
-                    self._save_pending(p)
-            except queue.Empty:
-                pass
-            if time.monotonic() >= next_flush:
-                self._flush_pending(session)
-                next_flush = time.monotonic() + 30
+                event_id, payload, _ = row
+                status = self._post(self.event_url, json.loads(payload), session)
+                with db:
+                    if status is not None and 200 <= status < 300:
+                        db.execute("DELETE FROM events WHERE event_id = ?", (event_id,))
+                        print(f"[API] sent event {event_id}")
+                    elif status is None or status in (401, 403, 408, 425, 429) or status >= 500:
+                        db.execute("UPDATE events SET retry_at = ? WHERE event_id = ?",
+                                   (time.time() + self.retry_delay, event_id))
+                    else:
+                        db.execute("UPDATE events SET rejected_status = ? WHERE event_id = ?",
+                                   (status, event_id))
+                        print(f"[API] retained rejected event {event_id} (HTTP {status})")
 
 
 # ===================================================================
@@ -538,7 +574,7 @@ def run_camera(cam, cfg):
         for tr in list(tracks.values()):
             finalize(tr, "lost")
         reader.stop()
-        time.sleep(1)  # let the API thread send the last events
+        api.close()
         if show_window:
             cv2.destroyAllWindows()
         print(f"[{name}] stopped")

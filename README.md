@@ -94,8 +94,40 @@ If `api_key` is set, every request has `Authorization: Bearer <api_key>`.
 ```
 No heartbeat for over 60 s = the service or the PC is down.
 
+### Staging setup
+
+Set `api.enabled: true` and supply the staging endpoint URLs. HTTP is suitable
+for the local mock. Use HTTPS for staging and production. The service accepts
+literal URLs or environment-variable references:
+
+```yaml
+  event_url: $LPR_EVENT_URL
+  status_url: $LPR_STATUS_URL
+  api_key: $LPR_API_KEY
+```
+
+Ask the backend team to confirm both request schemas above, the bearer token,
+and the request size limit with base64 images enabled. For duplicate
+`event_id` values, return a 2xx response after finding the existing record.
+Treat events with `valid_format: false` as review candidates before using them
+for automatic parking records.
+
+Run `python lpr_service.py --camera test-video` with staging settings. Check
+that staging stores an event under its `event_id` and receives a heartbeat
+from `test-video`. Simulate a temporary outage and confirm that the backend
+stores queued events once it recovers, with one row per event ID.
+
 ### If the API is down
-Events are saved in `pending/<camera_id>.jsonl` and resent automatically every 30 s. Nothing is lost.
+
+Events are saved to `pending/<camera_id>.sqlite3` before sending. Transport
+errors, HTTP 401, 403, 408, 425, 429, and 5xx responses are retried after
+`api.retry_every_sec` (30 seconds by default). Other non-2xx responses leave
+the event in the queue database with its HTTP code in `rejected_status` for
+inspection. The worker continues sending other events. Heartbeats are sent
+once per interval and are not queued.
+
+Existing `pending/<camera_id>.jsonl` events are imported on startup and the
+original file is archived with a `.migrated` suffix.
 Every event is also written to `logs/plates_log.csv` with a snapshot in `snapshots/`.
 
 ## 5. What to edit

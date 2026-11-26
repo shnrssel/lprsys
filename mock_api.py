@@ -15,8 +15,11 @@ os.makedirs("mock_received", exist_ok=True)
 
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
+        if self.path not in ("/api/plate-events", "/api/camera-status"):
+            self.send_error(404)
+            return
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        if self.path.endswith("/plate-events"):
+        if self.path == "/api/plate-events":
             img = body.pop("plate_image_b64", None)
             body.pop("frame_image_b64", None)
             if img:
@@ -38,4 +41,4 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     print("Mock API on http://localhost:8000  (Ctrl+C to stop)")
-    HTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+    HTTPServer(("localhost", 8000), Handler).serve_forever()
