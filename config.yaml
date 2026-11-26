@@ -1,0 +1,80 @@
+# ===================================================================
+# LPR Live Tracking: campus parking lots (Hikvision RTSP)
+# ===================================================================
+
+model:
+  weights: models/best.pt     # YOLOv8n from Results2 (preprocessed dataset, mAP50 0.971)
+  device: 0                   # 0 = first NVIDIA GPU, "cpu" = no GPU
+  half: true                  # FP16 on GPU (faster). Ignored on CPU
+  conf: 0.45                  # detection confidence
+  imgsz: 640                  # same as training
+
+ocr:
+  engine: paddle              # paddle (team default) or easyocr
+  use_gpu: false              # true only if paddlepaddle-gpu is installed
+  # Fine-tuned PaddleOCR: set these when the fine-tuned model is ready (leave blank for pre-trained)
+  rec_model_dir: ""
+  det_model_dir: ""
+  every_n_frames: 3           # OCR each tracked plate every N frames
+  min_votes: 3                # same reading needed N times before it is sent
+  min_conf: 0.60              # min average OCR confidence to send
+  min_plate_width: 60         # px, skip plates too small to read
+
+tracking:
+  tracker: bytetrack.yaml     # bytetrack.yaml or botsort.yaml
+  lost_frames: 30             # frames unseen before a track closes
+  cooldown_sec: 60            # same plate on same camera is not re-sent within this time
+
+# ---- Your API ------------------------------------------------------
+api:
+  enabled: true
+  event_url: http://localhost:8000/api/plate-events      # POST one JSON per detected vehicle
+  status_url: http://localhost:8000/api/camera-status    # POST camera heartbeat (leave blank to disable)
+  status_every_sec: 30
+  api_key: ""                 # sent as "Authorization: Bearer <api_key>" (leave blank if none)
+  timeout_sec: 5
+  send_plate_image: true      # base64 JPEG of the plate crop
+  send_frame_image: false     # base64 JPEG of the full frame (bigger payload)
+  offline_queue_dir: pending  # events saved here if the API is down, resent automatically
+
+# ---- Hikvision cameras ---------------------------------------------
+# RTSP is built as: rtsp://<username>:<password>@<ip>:<port>/Streaming/Channels/<channel><01|02>
+#   stream: main -> 101 (full resolution, best for plates)
+#   stream: sub  -> 102 (low resolution, lighter)
+# For an NVR, use the NVR IP and the camera's channel number.
+# Password can be read from an environment variable: password: $CAM_PASS
+# Or set url: directly to override everything.
+cameras:
+  - id: lot-a-entry
+    lot: Parking Lot A
+    direction: entry
+    ip: 192.168.1.64
+    port: 554
+    username: admin
+    password: $CAM_PASS
+    channel: 1
+    stream: main
+    enabled: false
+
+  - id: lot-a-exit
+    lot: Parking Lot A
+    direction: exit
+    ip: 192.168.1.65
+    port: 554
+    username: admin
+    password: $CAM_PASS
+    channel: 1
+    stream: main
+    enabled: false
+
+  # Example: test with a video file instead of a camera
+  - id: test-video
+    lot: Test
+    direction: entry
+    url: gate.mp4
+    enabled: true
+
+output:
+  show_window: true          # true = live preview window per camera (needs a monitor)
+  local_csv: logs/plates_log.csv
+  snapshots_dir: snapshots
