@@ -1,0 +1,11 @@
+# Python 3.10 or 3.11 (paddlepaddle 2.6.2 does not support 3.12+)
+# Install the CUDA build of PyTorch FIRST for GPU, e.g.:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+ultralytics==8.4.52
+opencv-python==4.6.0.66
+numpy==1.26.4
+paddlepaddle==2.6.2        # CPU OCR. For GPU OCR use paddlepaddle-gpu==2.6.2 instead
+paddleocr==2.7.3
+lap>=0.5.12                # ByteTrack
+pyyaml>=6.0
+requests>=2.31
