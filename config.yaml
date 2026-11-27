@@ -3,27 +3,34 @@
 # ===================================================================
 
 model:
-  weights: models/best.pt     # YOLOv8n from Results2 (preprocessed dataset, mAP50 0.971)
-  device: 0                   # 0 = first NVIDIA GPU, "cpu" = no GPU
-  half: true                  # FP16 on GPU (faster). Ignored on CPU
-  conf: 0.45                  # detection confidence
-  imgsz: 640                  # same as training
+  weights: models/best.pt
+  device: 0
+  half: true
+  conf: 0.35                  # lowered from 0.45 so slightly blurred fast plates still trigger
+  imgsz: 640
 
 ocr:
-  engine: paddle              # paddle (team default) or easyocr
-  use_gpu: false              # true only if paddlepaddle-gpu is installed
-  # Fine-tuned PaddleOCR: set these when the fine-tuned model is ready (leave blank for pre-trained)
+  engine: paddle
+  use_gpu: false
   rec_model_dir: ""
   det_model_dir: ""
-  every_n_frames: 3           # OCR each tracked plate every N frames
-  min_votes: 3                # same reading needed N times before it is sent
-  min_conf: 0.60              # min average OCR confidence to send
-  min_plate_width: 60         # px, skip plates too small to read
+  every_n_frames: 1           # CHANGED from 3 -> run OCR on EVERY frame a plate is visible
+  min_votes: 2                # CHANGED from 3 -> only needs 2 matching reads to confirm
+  min_conf: 0.55              # CHANGED from 0.60 -> slightly more forgiving on minor motion blur
+  min_plate_width: 50         # CHANGED from 60 -> catches the car earlier while it is still farther away
+  min_aspect_ratio: 1.3
+  require_valid_format: true
+  blacklist_words:
+    - SECURITY
+    - GUARD
+    - GATE
+    - ENTRANCE
+    - EXIT
 
 tracking:
-  tracker: bytetrack.yaml     # bytetrack.yaml or botsort.yaml
-  lost_frames: 30             # frames unseen before a track closes
-  cooldown_sec: 60            # same plate on same camera is not re-sent within this time
+  tracker: bytetrack.yaml
+  lost_frames: 60          # increased from 30 so brief detection drops keep the same ID
+  cooldown_sec: 60         # blocks duplicate logging of the same plate within 60 seconds            # same plate on same camera is not re-sent within this time
 
 # ---- Your API ------------------------------------------------------
 api:
@@ -38,12 +45,6 @@ api:
   offline_queue_dir: pending  # events saved here if the API is down, resent automatically
 
 # ---- Hikvision cameras ---------------------------------------------
-# RTSP is built as: rtsp://<username>:<password>@<ip>:<port>/Streaming/Channels/<channel><01|02>
-#   stream: main -> 101 (full resolution, best for plates)
-#   stream: sub  -> 102 (low resolution, lighter)
-# For an NVR, use the NVR IP and the camera's channel number.
-# Password can be read from an environment variable: password: $CAM_PASS
-# Or set url: directly to override everything.
 cameras:
   - id: lot-a-entry
     lot: Parking Lot A
@@ -67,12 +68,17 @@ cameras:
     stream: main
     enabled: false
 
-  # Example: test with a video file instead of a camera
+  # Test video with driveway ROI (excludes guards on the right sidewalk)
   - id: test-video
     lot: Test
     direction: entry
     url: gate.mp4
     enabled: true
+    roi:
+      - [0.05, 0.08]
+      - [0.53, 0.08]
+      - [0.62, 0.98]
+      - [0.02, 0.98]
 
 output:
   show_window: true          # true = live preview window per camera (needs a monitor)

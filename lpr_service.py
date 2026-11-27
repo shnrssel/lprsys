@@ -78,6 +78,7 @@ class LatestFrameReader:
     def __init__(self, url, name):
         self.url, self.name = url, name
         self.frame, self.frame_id = None, 0
+        self.consumed_id = 0
         self.changed = threading.Condition()
         self.online = False
         self.stopped = False
@@ -120,6 +121,8 @@ class LatestFrameReader:
                     break
                 startup_reads_left = 0
                 with self.changed:
+                    while self.is_file and self.frame_id != self.consumed_id and not self.stopped:
+                        self.changed.wait(0.05)
                     self.frame = frame
                     self.frame_id += 1
                     self.changed.notify()
@@ -137,7 +140,9 @@ class LatestFrameReader:
             self.changed.wait_for(
                 lambda: self.frame_id != last_id or self.stopped, timeout
             )
-            # Capture replaces the array on each read. Consumers can retain it.
+            if self.frame_id != last_id:
+                self.consumed_id = self.frame_id
+                self.changed.notify_all()
             return self.frame_id, self.frame if self.frame_id != last_id else None
 
     def stop(self):
@@ -161,6 +166,7 @@ TO_DIGIT = {"O": "0", "Q": "0", "D": "0", "U": "0", "I": "1", "L": "1", "J": "1"
             "Z": "2", "A": "4", "S": "5", "G": "6", "T": "7", "B": "8"}
 # Small text printed on PH plates that OCR may pick up
 NOISE_WORDS = ["PILIPINAS", "PHILIPPINES", "REPUBLIC", "LTO", "NCR", "REGION", "MATATAG"]
+DEFAULT_BLACKLIST = {"SECURITY", "GUARD", "GATE", "ENTRANCE", "EXIT"}
 
 
 def is_valid(t):
@@ -179,8 +185,10 @@ def fix_layout(t, n_letters, letters_first=True):
     return "".join(out)
 
 
-def normalize_plate(raw):
+def normalize_plate(raw, blacklist=DEFAULT_BLACKLIST):
     t = re.sub(r"[^A-Z0-9]", "", str(raw).upper())
+    if any(b in t for b in blacklist):
+        return "", False
     for w in NOISE_WORDS:
         t = t.replace(w, "")
     if not t:
@@ -198,6 +206,38 @@ def normalize_plate(raw):
 def display_plate(p):
     m = re.match(r"^([A-Z]+)(\d+)$", p) or re.match(r"^(\d+)([A-Z]+)$", p)
     return f"{m.group(1)} {m.group(2)}" if m else p
+
+
+def build_roi_polygon(roi_cfg, width, height):
+    if not roi_cfg or len(roi_cfg) < 3:
+        return None
+    pts = np.array([[int(x * width), int(y * height)] for x, y in roi_cfg], dtype=np.int32)
+    return pts.reshape((-1, 1, 2))
+
+
+def in_roi(x1, y1, x2, y2, roi_poly):
+    if roi_poly is None:
+        return True
+    cx, cy = float((x1 + x2) / 2.0), float(y2)
+    return cv2.pointPolygonTest(roi_poly, (cx, cy), False) >= 0
+
+
+def is_near_duplicate(plate, recent_sent, cooldown_sec):
+    now = time.time()
+    for prev_plate, sent_at in list(recent_sent.items()):
+        if now - sent_at >= cooldown_sec:
+            continue
+        if prev_plate == plate:
+            return True
+        if len(prev_plate) == len(plate):
+            diffs = sum(a != b for a, b in zip(prev_plate, plate))
+            if diffs <= 1:
+                return True
+        elif abs(len(prev_plate) - len(plate)) == 1:
+            longer, shorter = (prev_plate, plate) if len(prev_plate) > len(plate) else (plate, prev_plate)
+            if shorter in longer:
+                return True
+    return False
 
 
 # ===================================================================
@@ -451,19 +491,28 @@ def run_camera(cam, cfg):
     last_fid, frame_no, fps = 0, 0, 0.0
     t_prev = last_status = time.monotonic()
     every = int(ocfg.get("every_n_frames", 3))
+    min_aspect = float(ocfg.get("min_aspect_ratio", 1.3))
+    require_valid = bool(ocfg.get("require_valid_format", True))
+    blacklist = {str(w).upper() for w in ocfg.get("blacklist_words", DEFAULT_BLACKLIST)}
     show_window = out.get("show_window", False)
     status_interval = acfg.get("status_every_sec", 30)
+    roi_poly = None
 
     def finalize(tr, reason):
         if tr.sent:
             return
         plate, avg, n = tr.best()
-        if not plate or avg < ocfg.get("min_conf", 0.6):
+        if not plate:
             return
-        if n < ocfg.get("min_votes", 3) and not (reason == "lost" and n >= 2):
+        if require_valid and not is_valid(plate):
+            print(f"[{name}] SKIP invalid format: '{plate}' (conf={avg:.2f}, reads={n})")
             return
-        if time.time() - recent_sent.get(plate, 0) < tcfg.get("cooldown_sec", 60):
-            tr.sent = True  # same car seen again within cooldown, skip
+        min_needed = 1 if (reason == "lost" and is_valid(plate) and avg >= 0.65) else ocfg.get("min_votes", 2)
+        if avg < ocfg.get("min_conf", 0.55) or n < min_needed:
+            print(f"[{name}] SKIP low votes/conf: '{plate}' (conf={avg:.2f}, reads={n})")
+            return
+        if is_near_duplicate(plate, recent_sent, tcfg.get("cooldown_sec", 60)):
+            tr.sent = True  # same car or 1-char misread within cooldown, skip
             return
         tr.sent = True
         recent_sent[plate] = time.time()
@@ -515,6 +564,8 @@ def run_camera(cam, cfg):
                 last_fid = fid
                 frame_no += 1
                 H, W = frame.shape[:2]
+                if roi_poly is None and cam.get("roi"):
+                    roi_poly = build_roi_polygon(cam["roi"], W, H)
                 preview = frame.copy() if show_window else None
                 res = model.track(frame, persist=True, tracker=tcfg.get("tracker", "bytetrack.yaml"),
                                   conf=mcfg.get("conf", 0.45), imgsz=mcfg.get("imgsz", 640),
@@ -525,27 +576,42 @@ def run_camera(cam, cfg):
                     seen_at = now_iso()
                     for (x1, y1, x2, y2), tid, dc in zip(b.xyxy.astype(int),
                                                          b.id.astype(int), b.conf):
+                        if not in_roi(x1, y1, x2, y2, roi_poly):
+                            continue
+                        pw, ph = x2 - x1, y2 - y1
+                        if ph <= 0 or (pw / float(ph)) < min_aspect:
+                            continue
+                        if tid not in tracks:
+                            already_confirmed = False
+                            for prev_tr in tracks.values():
+                                if prev_tr.sent and prev_tr.last_frame == frame_no:
+                                    already_confirmed = True
+                                    break
+                            if already_confirmed:
+                                continue
                         tr = tracks.get(tid) or tracks.setdefault(tid, Track(tid, frame_no))
                         tr.last_frame, tr.last_seen = frame_no, seen_at
                         if (not tr.sent and (frame_no + tid) % every == 0
-                                and (x2 - x1) >= ocfg.get("min_plate_width", 60)):
-                            pw, ph = x2 - x1, y2 - y1
+                                and pw >= ocfg.get("min_plate_width", 60)):
                             crop = frame[max(0, y1 - ph // 10):min(H, y2 + ph // 10),
                                          max(0, x1 - pw // 20):min(W, x2 + pw // 20)]
                             if crop.size:
                                 raw, oc = ocr.read(crop)
-                                plate, valid = normalize_plate(raw)
+                                plate, valid = normalize_plate(raw, blacklist)
                                 tr.add(plate, valid, oc, crop, frame if acfg.get("send_frame_image") else None, float(dc))
-                                if tr.best()[2] >= ocfg.get("min_votes", 3):
+                                if tr.best()[2] >= ocfg.get("min_votes", 2):
                                     finalize(tr, "confirmed")
                         if preview is not None:
                             p = tr.best()[0]
                             col = (0, 200, 0) if tr.sent else (0, 200, 255)
                             cv2.rectangle(preview, (x1, y1), (x2, y2), col, 2)
-                            cv2.putText(preview, f"ID{tid} {display_plate(p) if p else '...'}", (x1, max(20, y1 - 8)),
+                            label = display_plate(p) if p else "..."
+                            if p and not tr.sent:
+                                label += "?"
+                            cv2.putText(preview, f"ID{tid} {label}", (x1, max(20, y1 - 8)),
                                         cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
 
-                for tid in [t for t, tr in tracks.items() if frame_no - tr.last_frame > tcfg.get("lost_frames", 30)]:
+                for tid in [t for t, tr in tracks.items() if frame_no - tr.last_frame > tcfg.get("lost_frames", 60)]:
                     finalize(tracks.pop(tid), "lost")
 
                 now = time.monotonic()
@@ -553,6 +619,8 @@ def run_camera(cam, cfg):
                 t_prev = now
 
                 if preview is not None:
+                    if roi_poly is not None:
+                        cv2.polylines(preview, [roi_poly], isClosed=True, color=(255, 180, 0), thickness=2)
                     cv2.rectangle(preview, (0, 0), (300, 36 + 26 * len(recent_list)), (30, 30, 30), -1)
                     cv2.putText(preview, f"{name}  FPS {fps:4.1f}", (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
                     for i, (p, t) in enumerate(recent_list):

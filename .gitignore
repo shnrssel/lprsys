@@ -5,3 +5,7 @@ __pycache__/
 logs/
 snapshots/
 pending/
+mock_received/
+snapshots/
+logs/
+pending/
