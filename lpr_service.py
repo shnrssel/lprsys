@@ -21,6 +21,7 @@ import requests
 import torch
 import yaml
 from ultralytics import YOLO
+from sentry_client import SentryClient
 
 logging.getLogger("ppocr").setLevel(logging.ERROR)
 
@@ -392,6 +393,7 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
     direction = cam_cfg.get("direction", "entry")
     roi_norm = cam_cfg.get("roi", [])
     source = build_source(cam_cfg)
+    is_file = isinstance(source, str) and not source.startswith("rtsp://")
 
     det_cfg = global_cfg.get("detection", {})
     model_path = det_cfg.get("model_path", "models/best.pt")
@@ -434,7 +436,14 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
         f"conf={conf_thresh}, ocr_conf={ocr_conf_thresh}, min_reads={min_reads}, min_w={min_plate_width_px}px"
     )
 
-    event_queue = EventQueue(Path(f"pending/{cam_id}.sqlite3"), global_cfg.get("api", {}))
+    api_cfg = global_cfg.get("api", {})
+    sentry = None
+    if api_cfg.get("mode") == "sentry":
+        if not is_file or api_cfg.get("allow_video_files", False):
+            sentry = SentryClient(Path(f"pending/sentry/{cam_id}.sqlite3"), api_cfg, cam_cfg)
+        event_queue = sentry
+    else:
+        event_queue = EventQueue(Path(f"pending/{cam_id}.sqlite3"), api_cfg)
 
     track_votes = defaultdict(Counter)
     track_seen_count = defaultdict(int)
@@ -446,7 +455,6 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
     recent_overlay = []
 
     retry_delay = 2
-    is_file = isinstance(source, str) and not source.startswith("rtsp://")
     last_cleanup_day = datetime.date.today()
     win_name = f"LPR - {cam_id}"
 
@@ -502,12 +510,16 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
             if not paused or last_display is None:
                 ret, frame = cap.read()
                 if not ret or frame is None:
+                    if sentry:
+                        sentry.status = "offline"
                     if is_file:
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                         reset_tracker_state()
                         continue
                     print(f"[{cam_id}] live stream interrupted/stale, reconnecting...")
                     break
+                if sentry:
+                    sentry.status = "online"
 
                 today = datetime.date.today()
                 if today != last_cleanup_day:
@@ -663,14 +675,15 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
                                                 top_score, str(snap_path)
                                             ])
 
-                                        event_queue.enqueue({
-                                            "timestamp": ts_iso,
-                                            "camera_id": cam_id,
-                                            "lot": lot_name,
-                                            "direction": direction,
-                                            "plate": disp_candidate,
-                                            "confidence": round(float(track_best_conf[tid]), 3),
-                                        })
+                                        if event_queue:
+                                            event_queue.enqueue({
+                                                "timestamp": ts_iso,
+                                                "camera_id": cam_id,
+                                                "lot": lot_name,
+                                                "direction": direction,
+                                                "plate": disp_candidate,
+                                                "confidence": round(float(track_best_conf[tid]), 3),
+                                            })
 
                                         recent_overlay.insert(0, (ts_short, disp_candidate))
                                         recent_overlay = recent_overlay[:5]
@@ -763,6 +776,8 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
                 key = cv2.waitKey(20 if paused else 1) & 0xFF
                 if key in (ord("q"), ord("Q")):
                     cap.release()
+                    if sentry:
+                        sentry.close()
                     cv2.destroyAllWindows()
                     return
                 elif key == ord(" ") and is_file:

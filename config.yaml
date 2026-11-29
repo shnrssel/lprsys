@@ -3,6 +3,13 @@ cameras:
     lot: Main Campus Gate
     direction: entry
     enabled: true
+    # Fill in the registered IDs before enabling SENTRY for this camera.
+    # sentry:
+    #   initiates_attempts: true
+    #   producer_id: ""
+    #   checkpoint_id: ""
+    #   lane_id: ""
+    #   device_key_env: SENTRY_DEVICE_KEY
     # --- LIVE HIKVISION RTSP MODE ---
     ip: 192.168.1.64
     port: 554
@@ -34,6 +41,9 @@ output:
   snapshot_retention_days: 30
 
 api:
+  mode: legacy                      # Set to sentry for the SENTRY 1.1 device API
+  base_url_env: SENTRY_BASE_URL      # SENTRY origin, without /api/v1
+  allow_video_files: false         # Enable only against a local mock or test backend
   url: ""                           # Add your university backend webhook URL here when ready
   api_key: ""
   timeout_sec: 5

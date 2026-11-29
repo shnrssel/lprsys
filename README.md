@@ -53,87 +53,42 @@ python lpr_service.py --camera test-video
 ```
 
 The test source plays once and exits at the end of the clip. It uses the
-configured API and output paths. To keep test events local, set
-`api.enabled: false` before running it.
+configured output paths. Leave the legacy webhook URL blank for local-only use.
 
-## 4. API contract (what the service sends)
-The API just needs to accept these two POST requests and return any 2xx status.
-If `api_key` is set, every request has `Authorization: Bearer <api_key>`.
+## 4. SENTRY 1.1.0 integration
 
-### `POST /api/plate-events`: one per vehicle
-```json
-{
-  "event_id": "0ff54b4e-565b-4995-8f71-f7e1d72c5b04",
-  "plate": "NAH4748",
-  "plate_display": "NAH 4748",
-  "valid_format": true,
-  "ocr_confidence": 0.95,
-  "detection_confidence": 0.887,
-  "reads": 3,
-  "camera_id": "lot-a-entry",
-  "lot": "Parking Lot A",
-  "direction": "entry",
-  "timestamp": "2026-11-22T18:51:52+08:00",
-  "first_seen": "2026-11-22T18:51:51+08:00",
-  "last_seen": "2026-11-22T18:51:52+08:00",
-  "plate_image_b64": "<base64 JPEG of the plate crop>"
-}
-```
-| Field | Notes |
-|---|---|
-| `event_id` | Unique. Make it a unique key in the database: if the API was slow, a queued event can be resent, so ignore duplicates |
-| `plate` | No spaces, uppercase. Use this for matching |
-| `valid_format` | `false` = OCR read something that is not a PH plate pattern. Flag for manual review |
-| `direction` | `entry` / `exit` from the camera config. Match entry and exit by `plate` to get parking duration |
-| `frame_image_b64` | Only when `send_frame_image: true` |
+The default `api.mode: legacy` uses the existing single-URL webhook
+(`api.url`). Set `api.mode: sentry` for a registered lane where the LPR
+camera initiates attempts.
 
-### `POST /api/camera-status`: heartbeat every 30 s per camera
-```json
-{"camera_id": "lot-a-entry", "lot": "Parking Lot A", "direction": "entry",
- "online": true, "fps": 14.8, "active_tracks": 1, "timestamp": "2026-11-22T18:52:20+08:00"}
-```
-No heartbeat for over 60 s = the service or the PC is down.
+1. Set `SENTRY_BASE_URL` to the backend origin, without `/api/v1`. The
+   handoff gives `http://127.0.0.1:8765` for a local backend dev stack.
+2. Under the camera's `sentry` section, set `initiates_attempts: true`,
+   `producer_id`, `checkpoint_id`, and `lane_id` using the backend's
+   registered values. Keep the camera's `direction` consistent with the
+   lane. Configure the environment variable named by `device_key_env`
+   (default `SENTRY_DEVICE_KEY`) with that producer's device key.
+3. Run the configured camera. Local video inputs send SENTRY requests
+   only when `api.allow_video_files: true`. Use that setting for a
+   controlled mock or development test.
 
-### Staging setup
+The service sends device heartbeats every 60 seconds. For each confirmed
+plate, it registers the attempt at `/api/v1/lanes/attempts` and submits the
+matching observation to `/api/v1/lanes/events` within the returned receipt
+window. CSV logs and snapshots remain local. The gate device owns passage
+confirmation.
 
-Set `api.enabled: true` and supply the staging endpoint URLs. HTTP is suitable
-for the local mock. Use HTTPS for staging and production. The service accepts
-literal URLs or environment-variable references:
-
-```yaml
-  event_url: $LPR_EVENT_URL
-  status_url: $LPR_STATUS_URL
-  api_key: $LPR_API_KEY
-```
-
-Ask the backend team to confirm both request schemas above, the bearer token,
-and the request size limit with base64 images enabled. For duplicate
-`event_id` values, return a 2xx response after finding the existing record.
-Treat events with `valid_format: false` as review candidates before using them
-for automatic parking records.
-
-Run `python lpr_service.py --camera test-video` with staging settings. Check
-that staging stores an event under its `event_id` and receives a heartbeat
-from `test-video`. Simulate a temporary outage and confirm that the backend
-stores queued events once it recovers, with one row per event ID.
-
-### If the API is down
-
-Events are saved to `pending/<camera_id>.sqlite3` before sending. Transport
-errors, HTTP 401, 403, 408, 425, 429, and 5xx responses are retried after
-`api.retry_every_sec` (30 seconds by default). Other non-2xx responses leave
-the event in the queue database with its HTTP code in `rejected_status` for
-inspection. The worker continues sending other events. Heartbeats are sent
-once per interval and are not queued.
-
-Existing `pending/<camera_id>.jsonl` events are imported on startup and the
-original file is archived with a `.migrated` suffix.
-Every event is also written to `logs/plates_log.csv` with a snapshot in `snapshots/`.
+SENTRY work is persisted under `pending/sentry/<camera_id>.sqlite3`.
+Requests with uncertain outcomes, including timeouts and HTTP 503, are
+retained and pause further observation processing for that camera until the
+outcome can be reconciled. Heartbeats continue. The database records the
+affected step and any HTTP error code and request ID returned by SENTRY.
+Rejected or expired observations are retained for inspection.
 
 ## 5. What to edit
 | Change | Where |
 |---|---|
-| API URLs, key, images on/off | `config.yaml` → `api` |
+| API mode and connection settings | `config.yaml` → `api` |
 | Field names sent to the API | `lpr_service.py` → `finalize()` → `event = {...}` |
 | Add/remove cameras | `config.yaml` → `cameras` |
 | Fine-tuned PaddleOCR (when ready) | `config.yaml` → `ocr.rec_model_dir` |
