@@ -1,86 +1,39 @@
-# ===================================================================
-# LPR Live Tracking: campus parking lots (Hikvision RTSP)
-# ===================================================================
-
-model:
-  weights: models/best.pt
-  device: 0
-  half: true
-  conf: 0.35                  # lowered from 0.45 so slightly blurred fast plates still trigger
-  imgsz: 640
-
-ocr:
-  engine: paddle
-  use_gpu: false
-  rec_model_dir: ""
-  det_model_dir: ""
-  every_n_frames: 1           # CHANGED from 3 -> run OCR on EVERY frame a plate is visible
-  min_votes: 2                # CHANGED from 3 -> only needs 2 matching reads to confirm
-  min_conf: 0.55              # CHANGED from 0.60 -> slightly more forgiving on minor motion blur
-  min_plate_width: 50         # CHANGED from 60 -> catches the car earlier while it is still farther away
-  min_aspect_ratio: 1.3
-  require_valid_format: true
-  blacklist_words:
-    - SECURITY
-    - GUARD
-    - GATE
-    - ENTRANCE
-    - EXIT
-
-tracking:
-  tracker: bytetrack.yaml
-  lost_frames: 60          # increased from 30 so brief detection drops keep the same ID
-  cooldown_sec: 60         # blocks duplicate logging of the same plate within 60 seconds            # same plate on same camera is not re-sent within this time
-
-# ---- Your API ------------------------------------------------------
-api:
-  enabled: true
-  event_url: http://localhost:8000/api/plate-events      # POST one JSON per detected vehicle
-  status_url: http://localhost:8000/api/camera-status    # POST camera heartbeat (leave blank to disable)
-  status_every_sec: 30
-  api_key: ""                 # sent as "Authorization: Bearer <api_key>" (leave blank if none)
-  timeout_sec: 5
-  send_plate_image: true      # base64 JPEG of the plate crop
-  send_frame_image: false     # base64 JPEG of the full frame (bigger payload)
-  offline_queue_dir: pending  # events saved here if the API is down, resent automatically
-
-# ---- Hikvision cameras ---------------------------------------------
 cameras:
-  - id: lot-a-entry
-    lot: Parking Lot A
+  - id: main_gate_entry
+    lot: Main Campus Gate
     direction: entry
+    enabled: true
+    # --- LIVE HIKVISION RTSP MODE ---
     ip: 192.168.1.64
     port: 554
     username: admin
-    password: $CAM_PASS
+    password: $HIKVISION_PASSWORD   # Or replace with your actual password in quotes, e.g. "Admin12345"
     channel: 1
-    stream: main
-    enabled: false
-
-  - id: lot-a-exit
-    lot: Parking Lot A
-    direction: exit
-    ip: 192.168.1.65
-    port: 554
-    username: admin
-    password: $CAM_PASS
-    channel: 1
-    stream: main
-    enabled: false
-
-  # Test video with driveway ROI (excludes guards on the right sidewalk)
-  - id: test-video
-    lot: Test
-    direction: entry
-    url: gate.mp4
-    enabled: true
+    stream: main                    # 'main' = full 1080p HD (required for sharp plate OCR)
     roi:
-      - [0.05, 0.08]
-      - [0.53, 0.08]
-      - [0.62, 0.98]
-      - [0.02, 0.98]
+      - [0.05, 0.36]
+      - [0.74, 0.36]
+      - [0.74, 0.98]
+      - [0.05, 0.98]
+
+detection:
+  model_path: models/best.pt
+  conf_threshold: 0.25
+  ocr_conf_threshold: 0.48
+  min_reads: 3
+  cooldown_sec: 90
+  ocr_every_n_frames: 1
+  min_plate_width_px: 36
+  debug_ocr: false
 
 output:
-  show_window: true          # true = live preview window per camera (needs a monitor)
+  show_window: true                 # Set to false if running headless on a server without a monitor
+  max_display_width: 1280
   local_csv: logs/plates_log.csv
   snapshots_dir: snapshots
+  snapshot_retention_days: 30
+
+api:
+  url: ""                           # Add your university backend webhook URL here when ready
+  api_key: ""
+  timeout_sec: 5
