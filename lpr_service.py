@@ -10,6 +10,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
+from urllib.parse import quote
 
 # Force TCP transport & 5-second socket timeout for reliable 24/7 Hikvision RTSP streams
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp|stimeout;5000000")
@@ -300,10 +301,10 @@ def build_source(cam_cfg: dict):
         env_key = pw[1:]
         pw = os.environ.get(env_key, "")
         if not pw:
-            print(f"[WARNING] Environment variable {env_key} is empty! Set it before connecting.")
+            raise ValueError(f"{cam_cfg['id']}: set {env_key} before connecting to the live camera")
     channel = cam_cfg.get("channel", 1)
     stream = 1 if cam_cfg.get("stream", "main") == "main" else 2
-    return f"rtsp://{user}:{pw}@{ip}:{port}/Streaming/Channels/{channel}0{stream}"
+    return f"rtsp://{quote(user, safe='')}:{quote(pw, safe='')}@{ip}:{port}/Streaming/Channels/{channel}0{stream}"
 
 
 def point_in_roi(cx: float, cy: float, roi_norm: list) -> bool:
@@ -429,7 +430,7 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
     model = YOLO(model_path)
     ocr = PaddleOCR(use_angle_cls=False, lang="en", use_gpu=use_gpu, show_log=False)
 
-    safe_source_label = re.sub(r"://([^:]+):([^@]+)@", r"://\1:****@", str(source))
+    safe_source_label = re.sub(r"(://)[^/]*@", r"\1****@", str(source))
     print(
         f"[{cam_id}] connecting to {safe_source_label} | "
         f"{'GPU' if use_gpu else 'CPU'} (FP16={use_gpu}), "
@@ -830,6 +831,11 @@ def main():
     if not cameras:
         print("No matching or enabled cameras found in config.yaml.")
         return
+    for cam in cameras:
+        try:
+            build_source(cam)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if len(cameras) == 1:
         process_camera(cameras[0], cfg)

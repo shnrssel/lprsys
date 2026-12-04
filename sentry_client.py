@@ -2,6 +2,7 @@
 
 import datetime as dt
 import json
+import math
 import os
 import re
 import sqlite3
@@ -48,6 +49,9 @@ class SentryClient:
             raise ValueError("Set the SENTRY device key for the configured producer")
         self.headers = {"Authorization": f"Bearer {key}"}
         self.timeout = api_cfg.get("timeout_sec", 5)
+        self.max_registration_age = float(api_cfg.get("max_registration_age_sec", 10))
+        if not math.isfinite(self.max_registration_age) or self.max_registration_age <= 0:
+            raise ValueError("SENTRY max_registration_age_sec must be positive and finite")
         self.db_path = db_path
         db_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(db_path)) as db, db:
@@ -150,6 +154,16 @@ class SentryClient:
         if retry_at > time.time():
             return False
         payload = json.loads(serialized)
+        if state == "register":
+            occurred = dt.datetime.fromisoformat(payload["occurred_at"])
+            if (utc_now() - occurred).total_seconds() >= self.max_registration_age:
+                with db:
+                    db.execute("""
+                        UPDATE observations SET state='stale', diagnostic='Registration freshness window elapsed'
+                        WHERE event_id=? AND state='register'
+                    """, (event_id,))
+                print(f"[SENTRY {self.producer}] skipped stale registration for event {event_id}")
+                return True
         if receipt_closes_at and utc_now() >= dt.datetime.fromisoformat(
                 receipt_closes_at.replace("Z", "+00:00")):
             with db:

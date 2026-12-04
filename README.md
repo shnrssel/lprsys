@@ -103,6 +103,9 @@ did not provide a receipt timestamp, only that bounded probe sequence is
 available. An `ATTEMPT_NOT_OPEN` response is retained for inspection.
 A fresh attempt requires a fresh confirmed read. Rejected, expired, and
 unresolved records retain their state and available diagnostics.
+Pending reads older than `api.max_registration_age_sec` (10 seconds by
+default) are marked stale before they can open a new attempt. This is a
+local safeguard. Confirm the appropriate cutoff during the joint lane test.
 
 ## 5. What to edit
 | Change | Where |
