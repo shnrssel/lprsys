@@ -438,7 +438,9 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
 
     api_cfg = global_cfg.get("api", {})
     sentry = None
-    if api_cfg.get("mode") == "sentry":
+    if api_cfg.get("mode") == "local":
+        event_queue = None
+    elif api_cfg.get("mode") == "sentry":
         if not is_file or api_cfg.get("allow_video_files", False):
             sentry = SentryClient(Path(f"pending/sentry/{cam_id}.sqlite3"), api_cfg, cam_cfg)
         event_queue = sentry
@@ -473,6 +475,7 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
         paused = False
         last_display = None
         empty_frames_streak = 0
+        file_startup_reads = 120
 
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) if is_file else 0
         video_fps = cap.get(cv2.CAP_PROP_FPS) if is_file else 30.0
@@ -513,13 +516,18 @@ def process_camera(cam_cfg: dict, global_cfg: dict):
                     if sentry:
                         sentry.status = "offline"
                     if is_file:
+                        if file_startup_reads:
+                            file_startup_reads -= 1
+                            continue
                         cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        file_startup_reads = 120
                         reset_tracker_state()
                         continue
                     print(f"[{cam_id}] live stream interrupted/stale, reconnecting...")
                     break
                 if sentry:
                     sentry.status = "online"
+                file_startup_reads = 0
 
                 today = datetime.date.today()
                 if today != last_cleanup_day:
@@ -799,14 +807,23 @@ def main():
     parser = argparse.ArgumentParser(description="Campus Parking LPR Service")
     parser.add_argument("--config", default="config.yaml", help="Path to config.yaml")
     parser.add_argument("--camera", default=None, help="Run a single camera ID")
+    parser.add_argument("--local-only", action="store_true",
+                        help="Keep live recognition, preview, and logs local")
+    parser.add_argument("--video", type=Path, help="Use a local video for the selected camera")
     args = parser.parse_args()
+    if args.video and (not args.camera or not args.video.is_file()):
+        parser.error("--video requires --camera and an existing video file")
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    if args.local_only or args.video:
+        cfg.setdefault("api", {})["mode"] = "local"
 
     cameras = cfg.get("cameras", [])
     if args.camera:
         cameras = [c for c in cameras if c.get("id") == args.camera]
+        if args.video and cameras:
+            cameras[0] = {**cameras[0], "url": str(args.video.resolve()), "roi": []}
     else:
         cameras = [c for c in cameras if c.get("enabled", False)]
 

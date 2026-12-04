@@ -30,6 +30,8 @@ class SentryClient:
         device = camera.get("sentry", {})
         if device.get("initiates_attempts") is not True:
             raise ValueError("SENTRY requires an explicitly configured LPR-initiated lane")
+        if device.get("car_only") is not True:
+            raise ValueError("SENTRY requires a car-only camera feed until vehicle type can be verified")
         self.producer = device.get("producer_id", "")
         self.lane = {
             "checkpoint_id": device.get("checkpoint_id", ""),
@@ -59,6 +61,11 @@ class SentryClient:
                     diagnostic TEXT
                 )
             """)
+            columns = {row[1] for row in db.execute("PRAGMA table_info(observations)")}
+            if "retry_at" not in columns:
+                db.execute("ALTER TABLE observations ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+            if "retries" not in columns:
+                db.execute("ALTER TABLE observations ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
         self.boot_id = str(uuid.uuid4())
         self.started = time.monotonic()
         self.sequence = 0
@@ -114,6 +121,8 @@ class SentryClient:
             return "accepted", body["data"], diagnostic
         if response.status_code >= 500 or response.status_code == 408 or response.ok:
             return "uncertain", {}, diagnostic
+        if response.status_code == 409 and "ATTEMPT_NOT_OPEN" in identifiers[:2]:
+            return "not_open", {}, diagnostic
         return "rejected", {}, diagnostic
 
     def _heartbeat(self, session):
@@ -130,55 +139,71 @@ class SentryClient:
 
     def _advance(self, db, session):
         row = db.execute("""
-            SELECT event_id, attempt_id, payload, state, receipt_closes_at FROM observations
-            WHERE state IN ('register', 'observe')
-              AND NOT EXISTS (
-                  SELECT 1 FROM observations WHERE state IN ('register_uncertain', 'observe_uncertain')
-              )
+            SELECT event_id, attempt_id, payload, state, receipt_closes_at, retry_at, retries
+            FROM observations
+            WHERE state IN ('register', 'observe', 'register_uncertain', 'observe_uncertain')
             ORDER BY rowid LIMIT 1
         """).fetchone()
         if not row:
             return False
-        event_id, attempt_id, serialized, state, receipt_closes_at = row
+        event_id, attempt_id, serialized, state, receipt_closes_at, retry_at, retries = row
+        if retry_at > time.time():
+            return False
         payload = json.loads(serialized)
-        if state == "observe" and utc_now() >= dt.datetime.fromisoformat(
-            receipt_closes_at.replace("Z", "+00:00")
-        ):
+        if receipt_closes_at and utc_now() >= dt.datetime.fromisoformat(
+                receipt_closes_at.replace("Z", "+00:00")):
             with db:
                 db.execute("UPDATE observations SET state='expired' WHERE event_id=?", (event_id,))
             print(f"[SENTRY {self.producer}] receipt window closed for event {event_id}")
             return True
 
-        # Persist the possible-write state before making the request. A process
-        # interruption between POST and commit must also require reconciliation.
+        # A restart reconciles registration through the original observation.
+        # Observation retries always load the same persisted payload.
+        step = "register" if state == "register" else "observe"
+        in_flight = step + "_uncertain"
         with db:
             claimed = db.execute("UPDATE observations SET state=? WHERE event_id=? AND state=?",
-                                 (state + "_uncertain", event_id, state)).rowcount
+                                 (in_flight, event_id, state)).rowcount
         if not claimed:
             return True
-        if state == "register":
+        if step == "register":
             path = "/api/v1/lanes/attempts"
             payload = {
                 **{key: payload[key] for key in self.lane}, "attempt_id": attempt_id,
+                "vehicle_type": "car",
                 "initiating_event": {"source_id": payload["source_id"], "event_id": event_id},
             }
         else:
             path = "/api/v1/lanes/events"
         result, data, diagnostic = self._post(session, path, payload, 202)
-        next_state = state + "_" + result
+        next_state = step + "_" + result
         receipt = receipt_closes_at
+        retry_at = 0
         if result == "accepted":
-            if not self._matches_response(data, attempt_id, event_id, state):
-                next_state, diagnostic = state + "_uncertain", diagnostic + " inconsistent receipt"
-            elif state == "register":
+            if not self._matches_response(data, attempt_id, event_id, step):
+                next_state, diagnostic = in_flight, diagnostic + " inconsistent receipt"
+            elif step == "register":
                 next_state, receipt = "observe", data["receipt_closes_at"]
+        if next_state == in_flight:
+            if step == "register":
+                retry_at = time.time() + 1
+            elif retries < 3:
+                retry_at = time.time() + 2 ** retries
+                retries += 1
+                if receipt and retry_at >= dt.datetime.fromisoformat(
+                        receipt.replace("Z", "+00:00")).timestamp():
+                    next_state = "observe_unresolved"
+            else:
+                next_state = "observe_unresolved"
         with db:
             if next_state == "observe_accepted":
                 db.execute("DELETE FROM observations WHERE event_id=?", (event_id,))
             else:
                 db.execute("""
-                    UPDATE observations SET state=?, receipt_closes_at=?, diagnostic=? WHERE event_id=?
-                """, (next_state, receipt, diagnostic, event_id))
+                    UPDATE observations
+                    SET state=?, receipt_closes_at=?, diagnostic=?, retry_at=?, retries=?
+                    WHERE event_id=?
+                """, (next_state, receipt, diagnostic, retry_at, retries, event_id))
         if next_state not in ("observe", "observe_accepted"):
             print(f"[SENTRY {self.producer}] {next_state} for event {event_id}: {diagnostic}")
         return True

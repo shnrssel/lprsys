@@ -57,6 +57,19 @@ configured output paths. Leave the legacy webhook URL blank for local-only use.
 
 ## 4. SENTRY 1.1.0 integration
 
+For a live camera demo without backend traffic, run this from the checkout:
+
+```powershell
+python lpr_service.py --camera main_gate_entry --local-only
+```
+
+This keeps the live video preview, CSV, and snapshots available even without
+SENTRY credentials or a reachable backend. The camera still needs to be
+reachable from the computer running the demo.
+
+If the camera is unavailable, add `--video "C:/path/to/test_video.avi"` to
+the same command. Video overrides run locally and scan the whole frame.
+
 The default `api.mode: legacy` uses the existing single-URL webhook
 (`api.url`). Set `api.mode: sentry` for a registered lane where the LPR
 camera initiates attempts.
@@ -68,6 +81,9 @@ camera initiates attempts.
    registered values. Keep the camera's `direction` consistent with the
    lane. Configure the environment variable named by `device_key_env`
    (default `SENTRY_DEVICE_KEY`) with that producer's device key.
+   Set `car_only: true` only for a feed confirmed to contain cars exclusively.
+   Mixed-traffic feeds need a reliable vehicle-type signal before SENTRY
+   can be enabled. RFID devices initiate motorcycle attempts.
 3. Run the configured camera. Local video inputs send SENTRY requests
    only when `api.allow_video_files: true`. Use that setting for a
    controlled mock or development test.
@@ -79,11 +95,14 @@ window. CSV logs and snapshots remain local. The gate device owns passage
 confirmation.
 
 SENTRY work is persisted under `pending/sentry/<camera_id>.sqlite3`.
-Requests with uncertain outcomes, including timeouts and HTTP 503, are
-retained and pause further observation processing for that camera until the
-outcome can be reconciled. Heartbeats continue. The database records the
-affected step and any HTTP error code and request ID returned by SENTRY.
-Rejected or expired observations are retained for inspection.
+After an uncertain registration, the client probes with the original
+observation and attempt ID. It never replays the registration. After an
+uncertain observation write, the client retries the identical body with
+1, 2, and 4 second backoff within the known receipt window. If registration
+did not provide a receipt timestamp, only that bounded probe sequence is
+available. An `ATTEMPT_NOT_OPEN` response is retained for inspection.
+A fresh attempt requires a fresh confirmed read. Rejected, expired, and
+unresolved records retain their state and available diagnostics.
 
 ## 5. What to edit
 | Change | Where |

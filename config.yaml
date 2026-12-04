@@ -3,12 +3,13 @@ cameras:
     lot: Main Campus Gate
     direction: entry
     enabled: true
-    # Fill in the registered IDs before enabling SENTRY for this camera.
+    # Example IDs for the backend team's dev stack. Use registered campus IDs for deployment.
     # sentry:
     #   initiates_attempts: true
-    #   producer_id: ""
-    #   checkpoint_id: ""
-    #   lane_id: ""
+    #   car_only: false               # Set true only if this feed is car-only
+    #   producer_id: demo-lpr-cam-01
+    #   checkpoint_id: MAIN-GATE
+    #   lane_id: lane-1
     #   device_key_env: SENTRY_DEVICE_KEY
     # --- LIVE HIKVISION RTSP MODE ---
     ip: 192.168.1.64
